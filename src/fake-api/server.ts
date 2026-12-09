@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { FakeAdsStore, NotFoundError, ValidationError } from "./store.js";
+import { FakeAdsStore, GhostTimeoutError, NotFoundError, ValidationError } from "./store.js";
+import { isMode, MODES } from "./types.js";
 
 /**
  * A tiny HTTP wrapper around FakeAdsStore. Plain node:http, no framework,
@@ -10,7 +11,9 @@ import { FakeAdsStore, NotFoundError, ValidationError } from "./store.js";
  *   GET  /keywords/:id        one keyword
  *   PUT  /keywords/:id/bid    body {"bid": 0.55, "actor": "agent"}
  *   GET  /history/:id         the platform's change history for a keyword
- *   POST /_reset              back to seed data (test helper)
+ *   POST /_reset              back to seed data and normal mode (test helper)
+ *   GET  /_mode               current misbehaviour mode (test helper)
+ *   POST /_mode               body {"mode": "ghost-success"} (test helper)
  */
 export function createFakeApi(store = new FakeAdsStore()): Server {
   return createServer(async (req, res) => {
@@ -18,6 +21,7 @@ export function createFakeApi(store = new FakeAdsStore()): Server {
       await route(store, req, res);
     } catch (err) {
       if (err instanceof NotFoundError) return send(res, 404, { error: err.message });
+      if (err instanceof GhostTimeoutError) return send(res, 504, { error: err.message });
       if (err instanceof ValidationError || err instanceof SyntaxError) return send(res, 400, { error: err.message });
       send(res, 500, { error: "internal error" });
     }
@@ -44,12 +48,21 @@ async function route(store: FakeAdsStore, req: IncomingMessage, res: ServerRespo
     return send(res, 200, store.setBid(parts[1]!, body.bid, actor));
   }
   if (method === "GET" && parts.length === 2 && parts[0] === "history") {
-    if (!store.getKeyword(parts[1]!)) throw new NotFoundError(parts[1]!);
+    if (!store.has(parts[1]!)) throw new NotFoundError(parts[1]!);
     return send(res, 200, store.getHistory(parts[1]!));
   }
   if (method === "POST" && parts.length === 1 && parts[0] === "_reset") {
     store.reset();
     return send(res, 204);
+  }
+  if (parts.length === 1 && parts[0] === "_mode") {
+    if (method === "GET") return send(res, 200, { mode: store.getMode() });
+    if (method === "POST") {
+      const body = (await readJson(req)) as { mode?: unknown };
+      if (!isMode(body.mode)) throw new ValidationError(`mode must be one of: ${MODES.join(", ")}`);
+      store.setMode(body.mode);
+      return send(res, 200, { mode: store.getMode() });
+    }
   }
   send(res, 404, { error: `no route for ${method} ${url.pathname}` });
 }
